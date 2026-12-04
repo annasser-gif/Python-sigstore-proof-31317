@@ -1,0 +1,342 @@
+name: Verify Python 3.13.17 public Windows embed x64 archive
+'on': workflow_dispatch
+permissions: {}
+
+jobs:
+  proof:
+    if: github.server_url == 'https://github.com' && github.event.repository.visibility == 'public' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      ZIP: python-3.13.17-embed-amd64.zip
+      ZIP_SHA: 9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38
+      BUNDLE_SHA: a98bbb61619a5b924c6eb91f566ae4f68253d0f5ac176ff0153b8a42dfc9bdad
+      COSIGN_SHA: 318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6
+      KMS_SHA: 08a51657fa371fa91b518c13ba3491402762b31f97e00dd1b4054a8222630faf
+      KEYLESS_SHA: 018f5d1e338d5f360a805fa55d8a18a90243ea8f766f01d21ba0d154c99f7fc6
+      ISSUER: https://accounts.google.com
+      PYTHON_SIGNER: thomas@python.org
+      COSIGN_SIGNER: keyless@projectsigstore.iam.gserviceaccount.com
+
+    steps:
+      - name: Prepare a private temporary directory on the standard runner
+        id: setup
+        env:
+          KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$KIND" = github-hosted
+          test "$RUNNER_ARCH" = X64
+          test "$RUNNER_OS" = Linux
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/public-proof.XXXXXXXXXX")
+          mkdir "$work/payload"
+          printf 'WORK=%s\n' "$work" >> "$GITHUB_ENV"
+          printf 'Runner image=%s; workflow commit=%s; run=%s/%s\n' "$ImageVersion" "$GITHUB_WORKFLOW_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pin the public archive, both Cosign signatures and the historical root
+        id: inputs
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          cd "$WORK/payload"
+          umask 077
+          release=https://github.com/sigstore/cosign/releases/download/v3.1.6
+          python=https://www.python.org/ftp/python/3.13.17
+          root=https://raw.githubusercontent.com/sigstore/root-signing/170f1eed31fdb3460ed1010cfd280335a26d7c19/metadata/root_history
+          fetch() {
+            local url=$1 file=$2 size=$3 digest=$4
+            curl --fail --silent --show-error --location --max-redirs 4 --proto '=https' --proto-redir '=https' \
+              --connect-timeout 15 --max-time 300 --retry 1 --retry-max-time 480 "$url" -o "$file"
+            test "$(stat -c %s -- "$file")" = "$size"
+            printf '%s  %s\n' "$digest" "$file" | sha256sum --check --strict
+            printf '%s bytes=%s sha256=%s\n' "$file" "$size" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          }
+          fetch "$python/$ZIP" "$ZIP" 11441267 "$ZIP_SHA"
+          fetch "$python/$ZIP.sigstore" "$ZIP.sigstore" 7436 "$BUNDLE_SHA"
+          fetch "$release/cosign-linux-amd64" cosign 147143814 "$COSIGN_SHA"
+          fetch "$release/cosign-linux-amd64-kms.sigstore.json" kms.json 4081 "$KMS_SHA"
+          fetch "$release/cosign-linux-amd64.sigstore.json" keyless.json 6659 "$KEYLESS_SHA"
+          fetch "$root/14.root.json" ../14.root.json 5490 c8c41ec13f06ccabf5b48541ee2550098b4c7b5349e1d180390c29a7d5c2642c
+
+      - name: Bootstrap an independent TUF client using reviewed Linux wheels
+        id: bootstrap
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          umask 077
+          /usr/bin/python3.12 -I -c 'import platform, sys; assert (sys.implementation.name, sys.version_info[:2], platform.machine()) == ("cpython", (3, 12), "x86_64")'
+          /usr/bin/python3.12 -I -m venv venv
+          cat > requirements.txt <<'LOCK'
+          tuf @ https://files.pythonhosted.org/packages/a2/10/171e306e4a19ff980b9029ce5a523881e34bc6a2a52750fb1853f49f0fb9/tuf-7.0.1-py3-none-any.whl --hash=sha256:d30434bda6e079ab303fb30d1b3006d939a10ca34783b1573d61cd9b802fa45c
+          securesystemslib @ https://files.pythonhosted.org/packages/50/1e/56bf4531475c32a8503c040ab7f05c34430a0c6b5744bf6c373246dd3c97/securesystemslib-1.6.0-py3-none-any.whl --hash=sha256:1c1aa00f058f4851f038d409c8ca4a727db854a91f07ec3a0fa047bb93e43e0e
+          urllib3 @ https://files.pythonhosted.org/packages/92/9d/c4e665119135114480843e7ab388fa94d8480650450e6f8e26b70d323a4c/urllib3-2.8.0-py3-none-any.whl --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3
+          cryptography @ https://files.pythonhosted.org/packages/d3/69/2c833a049475e0a3444e94c7d0aca0aa51d166374a449b09e92ac98138de/cryptography-50.0.2-cp311-abi3-manylinux_2_34_x86_64.whl --hash=sha256:9dab55f57c74c3cad24c323bacbbd04be4705ba6eb0d92e920b1fc4837ed5079
+          cffi @ https://files.pythonhosted.org/packages/b1/db/dceb9dd5b231e1da801793f8acc9f3c52a7e1afe40bb1aae37e02b0faad5/cffi-2.1.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl --hash=sha256:c1453022f490d2459a11819d83ad1d586e9ff65a12ac3e705ffebd46d3685dcf
+          pycparser @ https://files.pythonhosted.org/packages/b6/ae/315bbeee126a769cbde43cf4908acb4b40408d8bf8bbf334dd7368d8dadf/pycparser-3.12-py3-none-any.whl --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
+          LOCK
+          venv/bin/python -I -m pip --isolated --disable-pip-version-check --no-cache-dir install --no-deps --no-index --require-hashes --only-binary=:all: -r requirements.txt
+          venv/bin/python -I -m pip --isolated --disable-pip-version-check check
+          sha256sum requirements.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Refresh production TUF from v14 and authenticate all three targets
+        id: trust
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          umask 077
+          venv/bin/python -I - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from datetime import datetime, timezone
+          from hashlib import sha256
+          import json
+          import os
+          from pathlib import Path
+
+          MIRROR = "https://tuf-repo-cdn.sigstore.dev/"
+          POLICY = {
+              14: (5490, "c8c41ec13f06ccabf5b48541ee2550098b4c7b5349e1d180390c29a7d5c2642c"),
+              16: (5630, "27aea7e372aa7864065174f0661784fcf8b0e28b1dbfebeada31a0f1fb19167f"),
+          }
+          TARGETS = ("artifact.pub", "trusted_root.json", "signing_config.v0.2.json")
+
+
+          def identity(raw):
+              return len(raw), sha256(raw).hexdigest()
+
+
+          def require(condition, message):
+              if not condition:
+                  raise ValueError(message)
+
+
+          def audit_roots(meta, bootstrap, limit):
+              # The bootstrap root is supplied by the caller and is not part of
+              # python-tuf's root_history cache; that cache starts with rotations.
+              bootstrap_role = json.loads(bootstrap)["signed"]
+              require(bootstrap_role["_type"] == "root" and bootstrap_role["version"] == 14,
+                      "Unexpected bootstrap root identity")
+              require(identity(bootstrap) == POLICY[14], "Different checkpoint bootstrap root v14")
+              print(f"bootstrap v14 sha256={identity(bootstrap)[1]} expires={bootstrap_role['expires']}")
+
+              active = (meta / "root.json").read_bytes()
+              last = json.loads(active)["signed"]["version"]
+              require(16 <= last < 14 + limit, "Missing checkpoint or root rotation limit reached")
+              final = bootstrap
+              for version in range(15, last + 1):
+                  raw = (meta / "root_history" / f"{version}.root.json").read_bytes()
+                  role = json.loads(raw)["signed"]
+                  require(role["_type"] == "root" and role["version"] == version, "Non-contiguous roots")
+                  if version in POLICY:
+                      require(identity(raw) == POLICY[version], f"Different checkpoint root v{version}")
+                  print(f"root_history v{version} sha256={identity(raw)[1]} expires={role['expires']}")
+                  final = raw
+              require(active == final, "Active root differs from final transition")
+
+
+          def audit_freshness(meta, now):
+              paths = sorted(meta.glob("*.json"))
+              require({"root", "timestamp", "snapshot", "targets"} <= {p.stem for p in paths},
+                      "Missing a top-level role")
+              deadlines = []
+              for path in paths:
+                  raw = path.read_bytes()
+                  role = json.loads(raw)["signed"]
+                  expiry = datetime.fromisoformat(role["expires"].replace("Z", "+00:00"))
+                  require(expiry > now, f"Expired current metadata: {path.name}")
+                  deadlines.append(int(expiry.timestamp()))
+                  print(f"metadata {path.name} v{role['version']} sha256={identity(raw)[1]} expires={role['expires']}")
+              return min(deadlines)
+
+
+          def fetch_targets(updater, out):
+              for name in TARGETS:
+                  target = updater.get_targetinfo(name)
+                  require(target is not None and target.path == name, f"Missing authenticated target {name}")
+                  path = out / name
+                  updater.download_target(target, filepath=str(path))
+                  size, digest = identity(path.read_bytes())
+                  require((size, digest) == (target.length, target.hashes["sha256"]), f"Target mismatch: {name}")
+                  print(f"target {name} length={size} sha256={digest}")
+
+
+          def main():
+              from tuf.ngclient import Updater
+              from tuf.ngclient.config import UpdaterConfig
+
+              meta = Path("metadata")
+              meta.mkdir()
+              bootstrap = Path("14.root.json").read_bytes()
+              require(identity(bootstrap) == POLICY[14], "Unknown v14 bootstrap")
+              config = UpdaterConfig()
+              updater = Updater(metadata_dir=str(meta), metadata_base_url=MIRROR,
+                                target_base_url=MIRROR + "targets/", target_dir="payload",
+                                config=config, bootstrap=bootstrap)
+              updater.refresh()
+              audit_roots(meta, bootstrap, config.max_root_rotations)
+              fetch_targets(updater, Path("payload"))
+              deadline = audit_freshness(meta, datetime.now(timezone.utc))
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+                  print(f"expires={deadline}", file=stream)
+                  for name, key in (("artifact.pub", "key_sha"), ("trusted_root.json", "root_sha")):
+                      print(f"{key}={identity((Path('payload') / name).read_bytes())[1]}", file=stream)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Authenticate the Cosign executable with OpenSSL before first use
+        id: kms
+        env:
+          KEY_SHA: ${{ steps.trust.outputs.key_sha }}
+          EXPIRES: ${{ steps.trust.outputs.expires }}
+        run: |
+          set -euo pipefail
+          cd "$WORK/payload"
+          test "$(date -u +%s)" -lt "$EXPIRES"
+          printf '%s  %s\n' "$KEY_SHA" artifact.pub "$COSIGN_SHA" cosign "$KMS_SHA" kms.json | sha256sum --check --strict
+          jq -er '.messageSignature.signature | select(type == "string" and length > 0)' kms.json | base64 --decode > "$WORK/kms.sig"
+          test -s "$WORK/kms.sig"
+          openssl dgst -sha256 -verify artifact.pub -signature "$WORK/kms.sig" cosign
+          test "$(date -u +%s)" -lt "$EXPIRES"
+          chmod 0555 cosign
+          printf 'KMS artifact-key signature verified by %s\n' "$(openssl version)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify Cosign and Python in disposable offline containers
+        id: offline
+        timeout-minutes: 7
+        env:
+          ROOT_SHA: ${{ steps.trust.outputs.root_sha }}
+          EXPIRES: ${{ steps.trust.outputs.expires }}
+        run: |
+          set -euo pipefail
+          cd "$WORK/payload"
+          umask 077
+          scope=$(basename -- "$WORK")
+          label="dev.sigstore.public-proof=$scope"
+          # No image exists yet. Refuse collisions before arming the cleanup script.
+          existing=$(docker ps --all --quiet --filter "label=$label")
+          test -z "$existing"
+          existing=$(docker image ls --quiet --filter "label=$label")
+          test -z "$existing"
+          cat > "$WORK/cleanup.tmp" <<'CLEAN'
+          set -euo pipefail
+          scope=$(basename -- "$WORK")
+          label="dev.sigstore.public-proof=$scope"
+          containers=$(docker ps --all --quiet --no-trunc --filter "label=$label")
+          for id in $containers; do docker container rm --force "$id" >/dev/null; done
+          images=$(docker image ls --quiet --no-trunc --filter "label=$label" | sort -u)
+          for id in $images; do docker image rm "$id" >/dev/null; done
+          remaining=$(docker ps --all --quiet --filter "label=$label")
+          test -z "$remaining"
+          remaining=$(docker image ls --quiet --filter "label=$label")
+          test -z "$remaining"
+          CLEAN
+          mv "$WORK/cleanup.tmp" "$WORK/cleanup.sh"
+          finish() {
+            rc=$?
+            trap - EXIT
+            bash "$WORK/cleanup.sh" || rc=1
+            exit "$rc"
+          }
+          trap finish EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          printf '%s  %s\n' "$ROOT_SHA" trusted_root.json "$COSIGN_SHA" cosign "$KEYLESS_SHA" keyless.json \
+            "$ZIP_SHA" "$ZIP" "$BUNDLE_SHA" "$ZIP.sigstore" | sha256sum --check --strict
+          chmod 0444 trusted_root.json keyless.json "$ZIP" "$ZIP.sigstore"
+          image=$(tar --format=ustar -cf - cosign keyless.json trusted_root.json "$ZIP" "$ZIP.sigstore" |
+            docker import --change "LABEL $label" -)
+          [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+
+          run_offline() {
+            local phase=$1 cid state rc=0
+            shift
+            echo "Starting offline gate: $phase"
+            test "$(date -u +%s)" -lt "$EXPIRES"
+            cid=$(docker create --label "$label" --pull=never --network=none --ipc=private \
+              --cap-drop=ALL --read-only --security-opt=no-new-privileges --user=65534:65534 \
+              --env HOME=/ --cpus=2 --memory=2g --memory-swap=2g --pids-limit=128 \
+              "$image" /cosign "$@")
+            docker inspect "$cid" | jq -e --arg image "$image" '.[0] |
+              .Image == $image and .HostConfig.NetworkMode == "none" and .HostConfig.IpcMode == "private"
+              and ((.HostConfig.PidMode // "") == "") and .HostConfig.ReadonlyRootfs
+              and (.HostConfig.Privileged | not) and .HostConfig.CapDrop == ["ALL"]
+              and .Config.User == "65534:65534" and (.Mounts | length == 0)
+              and (.HostConfig.SecurityOpt | any(startswith("no-new-privileges")))
+              and .HostConfig.NanoCpus == 2000000000 and .HostConfig.Memory == 2147483648
+              and .HostConfig.MemorySwap == 2147483648 and .HostConfig.PidsLimit == 128' >/dev/null
+            test "$(date -u +%s)" -lt "$EXPIRES"
+            docker start --attach "$cid" > "$WORK/$phase.out" || rc=$?
+            state=$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$cid")
+            printf '%s image=%s container=%s attach=%s state=%s\n' "$phase" "$image" "$cid" "$rc" "$state" | tee -a "$GITHUB_STEP_SUMMARY"
+            test "$rc" = 0
+            test "$state" = 'exited 0 false'
+            test "$(date -u +%s)" -lt "$EXPIRES"
+          }
+
+          run_offline self verify-blob --bundle /keyless.json --trusted-root /trusted_root.json \
+            --certificate-identity "$COSIGN_SIGNER" --certificate-oidc-issuer "$ISSUER" /cosign
+          echo 'self=PASS' >> "$GITHUB_OUTPUT"
+          run_offline version version --json
+          jq -e '.gitVersion == "v3.1.6" and .platform == "linux/amd64"' "$WORK/version.out" >/dev/null
+          jq -c '{gitVersion,platform,gitCommit}' "$WORK/version.out" >> "$GITHUB_STEP_SUMMARY"
+          echo 'version=PASS' >> "$GITHUB_OUTPUT"
+          run_offline python verify-blob --bundle "/$ZIP.sigstore" --trusted-root /trusted_root.json \
+            --certificate-identity "$PYTHON_SIGNER" --certificate-oidc-issuer "$ISSUER" \
+            --use-signed-timestamps "/$ZIP"
+          test "$(date -u +%s)" -lt "$EXPIRES"
+          echo 'python=PASS' >> "$GITHUB_OUTPUT"
+
+      - name: Confirm run-owned resources are gone
+        id: cleanup
+        if: always() && steps.setup.outcome == 'success'
+        run: |
+          set -euo pipefail
+          case "$WORK" in "$RUNNER_TEMP"/public-proof.??????????) ;; *) exit 1 ;; esac
+          [[ -d "$WORK" && ! -L "$WORK" ]]
+          if [[ -f "$WORK/cleanup.sh" ]]; then
+            bash "$WORK/cleanup.sh"
+          fi
+          rm -r --one-file-system -- "$WORK"
+          [[ ! -e "$WORK" ]]
+          echo 'Run-owned temporary directory removed; armed Docker scope checked.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record the public provenance result
+        id: report
+        if: always()
+        env:
+          SETUP: ${{ steps.setup.outcome }}
+          INPUTS: ${{ steps.inputs.outcome }}
+          BOOTSTRAP: ${{ steps.bootstrap.outcome }}
+          TUF: ${{ steps.trust.outcome }}
+          KMS: ${{ steps.kms.outcome }}
+          OFFLINE: ${{ steps.offline.outcome }}
+          SELF: ${{ steps.offline.outputs.self }}
+          VERSION: ${{ steps.offline.outputs.version }}
+          PYTHON: ${{ steps.offline.outputs.python }}
+          CLEANUP: ${{ steps.cleanup.outcome }}
+        run: |
+          set -euo pipefail
+          stages="$SETUP/$INPUTS/$BOOTSTRAP/$TUF/$KMS/$OFFLINE/$CLEANUP"
+          gates="$SELF/$VERSION/$PYTHON"
+          result=INCOMPLETE
+          if [[ "$stages" == success/success/success/success/success/success/success && "$gates" == PASS/PASS/PASS ]]; then
+            result=PASS
+          elif [[ "$stages" == *failure* ]]; then
+            result=FAIL
+          fi
+          {
+            echo "### Public archive signature verification — $result"
+            echo "- setup=$SETUP inputs=$INPUTS bootstrap=$BOOTSTRAP TUF=$TUF openssl=$KMS offline=$OFFLINE cleanup=$CLEANUP"
+            echo "- Cosign keyless=${SELF:-unconfirmed} exact version=${VERSION:-unconfirmed} Python=${PYTHON:-unconfirmed}"
+            echo "- Cosign signer=$COSIGN_SIGNER; Python signer=$PYTHON_SIGNER; issuer=$ISSUER; Python requires RFC3161"
+            echo "- UTC=$(date -u +%FT%TZ); Windows runtime compatibility and protected deployment are outside this measurement."
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$result" = PASS
