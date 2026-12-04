@@ -1,0 +1,360 @@
+name: Windows Server 2025 embedded SQLite qualification
+'on': workflow_dispatch
+permissions: {}
+
+jobs:
+  qualify:
+    if: github.server_url == 'https://github.com' && github.event.repository.visibility == 'public' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Identify the standard Windows runner and reserve a unique name
+        id: plan
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          $arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          if ($env:RUNNER_KIND -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or
+              $env:RUNNER_ARCH -ne 'X64' -or $arch -ne 'X64' -or $os.ProductName -notlike '*Windows Server 2025*') {
+            throw 'Expected a standard GitHub-hosted Windows Server 2025 x64 VM'
+          }
+          $id = [guid]::NewGuid().ToString('N')
+          $parent = Get-Item -LiteralPath $env:RUNNER_TEMP
+          if (-not $parent.PSIsContainer -or $parent.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+            throw 'Unexpected runner temporary directory'
+          }
+          if (Test-Path -LiteralPath (Join-Path $parent.FullName "sqlite-proof-$id")) { throw 'Run name collision' }
+          "id=$id" >> $env:GITHUB_OUTPUT
+          "Server=$($os.ProductName) build=$($os.CurrentBuildNumber).$($os.UBR) arch=$arch runnerImage=$env:ImageVersion" >> $env:GITHUB_STEP_SUMMARY
+          "Run=$env:GITHUB_RUN_ID/$env:GITHUB_RUN_ATTEMPT workflowCommit=$env:GITHUB_WORKFLOW_SHA" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Verify the archive and exercise the embedded runtime
+        id: measure
+        timeout-minutes: 10
+        env:
+          RUN_NONCE: ${{ steps.plan.outputs.id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUN_NONCE -cnotmatch '^[0-9a-f]{32}$') { throw 'Invalid ownership nonce' }
+          $run = Join-Path $env:RUNNER_TEMP "sqlite-proof-$env:RUN_NONCE"
+          $null = New-Item -ItemType Directory -Path $run -ErrorAction Stop
+          "owned=$env:RUN_NONCE" >> $env:GITHUB_OUTPUT
+          $previous = Get-Location
+          try {
+            Set-Location -LiteralPath $run
+            $env:TEMP = $run
+            $env:TMP = $run
+            $archive = Join-Path $run 'python-3.13.17-embed-amd64.zip'
+            $url = 'https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip'
+            & "$env:SystemRoot\System32\curl.exe" -q --fail --silent --show-error --proto '=https' --connect-timeout 15 --max-time 150 --output $archive $url
+            if ($LASTEXITCODE -ne 0) { throw "Archive download failed ($LASTEXITCODE)" }
+            $sha = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($sha -ne '9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38' -or
+                (Get-Item -LiteralPath $archive).Length -ne 11441267) { throw 'Archive identity mismatch before extraction' }
+            "Archive bytes=11441267 SHA256=$sha; prior signature run=47329860238" >> $env:GITHUB_STEP_SUMMARY
+            $runtime = Join-Path $run 'runtime'
+            $null = New-Item -ItemType Directory -Path $runtime
+            $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+            try {
+              if ($zip.Entries.Count -ne 34) { throw 'Unexpected embedded distribution member count' }
+              foreach ($entry in $zip.Entries) {
+                if ($entry.FullName -cnotmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]*$') { throw 'Unexpected non-flat archive name' }
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $runtime $entry.FullName), $false)
+              }
+            } finally { $zip.Dispose() }
+
+            $pins = @{
+              'python.exe'    = '7c2fc2b303a4ee3cc14cc17b47bc6e8bca98c78792edd123b846a560da44b203'
+              'python313.dll' = '26026530507a7389e7892ce130e7c1753b32a2df03ec3721d45ad8c1705d40eb'
+              'python313.zip' = '58af5bf33dcfdedf72f60b0926fdb619cc2960c9d4200677531d35f626c8ee24'
+              '_sqlite3.pyd'  = '721707b1a66b51e2c1a3be964f4d5d0c6eb89dc6671b8ea121a10d46f5041338'
+              'sqlite3.dll'   = '9044e1dea980cd0514dc2e266e039320e35b00c6326fd2c2d14c6b3301c8518d'
+            }
+            foreach ($leaf in $pins.Keys | Sort-Object) {
+              $file = Join-Path $runtime $leaf
+              $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actual -cne $pins[$leaf]) { throw "Member hash mismatch for $leaf" }
+              "$leaf SHA256=$actual" >> $env:GITHUB_STEP_SUMMARY
+              if ($leaf -eq 'python313.zip') { continue }
+              $stream = [IO.BinaryReader]::new([IO.File]::OpenRead($file))
+              try {
+                if ($stream.ReadUInt16() -ne 0x5A4D) { throw 'Missing DOS header' }
+                $stream.BaseStream.Position = 0x3c
+                $stream.BaseStream.Position = $stream.ReadInt32()
+                if ($stream.ReadUInt32() -ne 0x4550 -or $stream.ReadUInt16() -ne 0x8664) { throw "Expected AMD64 PE: $leaf" }
+              } finally { $stream.Dispose() }
+            }
+            $versions = @{'sqlite3.dll'='3.50.4.0'; '_sqlite3.pyd'='3.13.17150.1013'}
+            foreach ($leaf in $versions.Keys) {
+              $v = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $runtime $leaf))
+              $numeric = "$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart).$($v.FilePrivatePart)"
+              if ($numeric -ne $versions[$leaf]) { throw "PE version mismatch: $leaf $numeric" }
+              "$leaf PE version=$numeric" >> $env:GITHUB_STEP_SUMMARY
+            }
+
+            $probe = Join-Path $run 'measure.py'
+            $source = @'
+          """Read the candidate's loaded modules, check Authenticode, and exercise SQLite."""
+          import ctypes as c
+          from ctypes import wintypes as w
+          from hashlib import sha256
+          from pathlib import Path
+          from uuid import UUID
+          import json
+          import struct
+          import sys
+
+          API = """
+          sqlite3_value_bytes sqlite3_enable_load_extension sqlite3_backup_pagecount sqlite3_blob_open
+          sqlite3_step sqlite3_create_window_function sqlite3_serialize sqlite3_value_blob
+          sqlite3_backup_step sqlite3_malloc64 sqlite3_value_double sqlite3_trace_v2
+          sqlite3_result_error_toobig sqlite3_libversion_number sqlite3_bind_double sqlite3_column_text
+          sqlite3_last_insert_rowid sqlite3_changes sqlite3_bind_blob sqlite3_column_count
+          sqlite3_column_type sqlite3_bind_text sqlite3_stmt_readonly sqlite3_result_blob
+          sqlite3_data_count sqlite3_exec sqlite3_column_int64 sqlite3_bind_null
+          sqlite3_column_bytes sqlite3_stmt_busy sqlite3_column_name sqlite3_column_blob
+          sqlite3_bind_parameter_count sqlite3_column_double sqlite3_bind_int64 sqlite3_reset
+          sqlite3_bind_parameter_name sqlite3_initialize sqlite3_complete sqlite3_libversion
+          sqlite3_threadsafe sqlite3_extended_errcode sqlite3_errmsg sqlite3_blob_close
+          sqlite3_blob_write sqlite3_blob_read sqlite3_blob_bytes sqlite3_column_decltype
+          sqlite3_progress_handler sqlite3_db_config sqlite3_load_extension sqlite3_close_v2
+          sqlite3_create_collation_v2 sqlite3_get_autocommit sqlite3_errstr sqlite3_limit
+          sqlite3_expanded_sql sqlite3_result_error_nomem sqlite3_value_int64 sqlite3_value_type
+          sqlite3_result_text sqlite3_sleep sqlite3_context_db_handle sqlite3_result_null
+          sqlite3_close sqlite3_prepare_v2 sqlite3_stricmp sqlite3_backup_finish
+          sqlite3_open_v2 sqlite3_value_text sqlite3_db_handle sqlite3_result_double
+          sqlite3_result_int64 sqlite3_busy_timeout sqlite3_user_data sqlite3_total_changes
+          sqlite3_finalize sqlite3_result_error sqlite3_free sqlite3_backup_init
+          sqlite3_interrupt sqlite3_deserialize sqlite3_backup_remaining sqlite3_create_function_v2
+          sqlite3_set_authorizer sqlite3_aggregate_context sqlite3_errcode
+          """.split()
+          API_SHA = "135af84ddb3ad65382c3cba75ee96e1d0ed666bb86b1dade4c74a8c6b0e63de6"
+          SQLITE_SOURCE = "2025-07-30 19:33:53 4d8adfb30e03f9cf27f800a2c1ba3c48fb4ca1b08b0f5ed59a4d5ecbf45e20a3"
+          PSF_LEAF = "e0ae1507fd26be1a95dac1fa4452539bbdca35e83717132d7be5462764a3a881"
+          P = c.c_void_p
+          U = w.DWORD
+
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+
+          def evidence(gate, **data):
+              print(json.dumps({"gate": gate, **data}, ensure_ascii=True), flush=True)
+
+
+          def signature(dll, name, result, *args):
+              fn = getattr(dll, name)
+              fn.restype, fn.argtypes = result, args
+              return fn
+
+
+          def check_authenticode(path, pin=None):
+              class FileInfo(c.Structure):
+                  _fields_ = [("size", U), ("path", w.LPCWSTR), ("file", P), ("subject", P)]
+
+              class Trust(c.Structure):
+                  _fields_ = [("size", U), ("callback", P), ("client", P), ("ui", U),
+                              ("revocation", U), ("choice", U), ("file", P), ("action", U),
+                              ("state", P), ("url", P), ("flags", U), ("context", U), ("settings", P)]
+
+              # Only the leading SDK fields used below are read from provider-owned memory.
+              class CertContext(c.Structure):
+                  _fields_ = [("encoding", U), ("der", P), ("length", U)]
+
+              class ProviderCert(c.Structure):
+                  _fields_ = [("size", U), ("cert", c.POINTER(CertContext))]
+
+              trust = c.WinDLL("wintrust.dll", winmode=0x800)
+              crypt = c.WinDLL("crypt32.dll", winmode=0x800)
+              verify = signature(trust, "WinVerifyTrust", w.LONG, P, P, c.POINTER(Trust))
+              get_provider = signature(trust, "WTHelperProvDataFromStateData", P, P)
+              get_signer = signature(trust, "WTHelperGetProvSignerFromChain", P, P, U, w.BOOL, U)
+              get_cert = signature(trust, "WTHelperGetProvCertFromChain", c.POINTER(ProviderCert), P, U)
+              cert_name = signature(crypt, "CertGetNameStringW", U, P, U, U, P, w.LPWSTR, U)
+              policy = (c.c_ubyte * 16).from_buffer_copy(UUID("00aac56b-cd44-11d0-8cc2-00c04fc295ee").bytes_le)
+              file = FileInfo(c.sizeof(FileInfo), str(path), None, None)
+              data = Trust(size=c.sizeof(Trust), ui=2, choice=1, file=c.addressof(file), action=1,
+                           flags=0x1000 | 0x2000 | 0x10)  # cache-only, disable MD2/MD4, no revocation
+              try:
+                  rc = verify(P(-1), policy, c.byref(data))
+                  evidence("WinVerifyTrust", file=path.name, result=f"0x{rc & 0xffffffff:08X}",
+                           policy="cache-only; online revocation not measured")
+                  require(rc == 0 and data.state, f"Untrusted Authenticode signature: {path.name}")
+                  provider = get_provider(data.state)
+                  require(provider, "Missing verified provider state")
+                  signer = get_signer(provider, 0, False, 0)
+                  require(signer, "Missing Authenticode signer")
+                  certificate = get_cert(signer, 0)
+                  require(certificate and certificate.contents.cert, "Missing verified leaf")
+                  leaf = certificate.contents.cert
+                  leaf_sha = sha256(c.string_at(leaf.contents.der, leaf.contents.length)).hexdigest()
+                  size = cert_name(leaf, 4, 0, None, None, 0)
+                  name = c.create_unicode_buffer(size)
+                  require(size > 1 and cert_name(leaf, 4, 0, None, name, size) == size, "Missing signer name")
+                  evidence("authenticode_signer", file=path.name, name=name.value, certificate_sha256=leaf_sha)
+                  require(name.value == "Python Software Foundation", "Unexpected Authenticode publisher")
+                  if pin:
+                      require(leaf_sha == pin, "Authenticode leaf differs from recorded SQLite signer")
+              finally:
+                  if data.state:
+                      data.action = 2
+                      require(verify(P(-1), policy, c.byref(data)) == 0, "WinVerifyTrust close failed")
+
+
+          def loaded_modules(kernel):
+              proc = signature(kernel, "GetCurrentProcess", P)()
+              enum = signature(kernel, "K32EnumProcessModules", w.BOOL, P, c.POINTER(P), U, c.POINTER(U))
+              filename = signature(kernel, "GetModuleFileNameW", U, P, w.LPWSTR, U)
+              handles = (P * 1024)()
+              needed = U()
+              require(enum(proc, handles, c.sizeof(handles), c.byref(needed)), "EnumProcessModules failed")
+              require(0 < needed.value <= c.sizeof(handles) and needed.value % c.sizeof(P) == 0,
+                      "Incomplete module inventory")
+              modules = {}
+              for handle in handles[:needed.value // c.sizeof(P)]:
+                  buf = c.create_unicode_buffer(32768)
+                  n = filename(handle, buf, len(buf))
+                  require(0 < n < len(buf), "Module filename unavailable or truncated")
+                  path = Path(buf.value)
+                  modules.setdefault(path.name.lower(), []).append((path, handle))
+              return modules
+
+
+          def verify_runtime(root, runtime_modules):
+              kernel = c.WinDLL("kernel32.dll", winmode=0x800)
+              modules = loaded_modules(kernel)
+              handles = {}
+              for name in runtime_modules:
+                  entries = modules.get(name, [])
+                  require(len(entries) == 1, f"Missing or ambiguous loaded {name}: {entries!r}")
+                  actual, handle = entries[0]
+                  require(actual.resolve(strict=True) == (root / name).resolve(strict=True),
+                          f"Unexpected loaded {name}: {actual}")
+                  handles[name] = handle
+                  evidence("loaded_module", file=name, path=str(actual), sha256=sha256(actual.read_bytes()).hexdigest())
+              require(len(API) == len(set(API)) == 87 and
+                      sha256(("\n".join(API) + "\n").encode("ascii")).hexdigest() == API_SHA,
+                      "Different API contract")
+              address = signature(kernel, "GetProcAddress", P, P, c.c_char_p)
+              missing = [s for s in API if not address(handles["sqlite3.dll"], s.encode("ascii"))]
+              evidence("sqlite_exports", expected=len(API), contract_sha256=API_SHA, missing=missing)
+              require(not missing, "Required SQLite exports unavailable")
+
+
+          def exercise(sqlite, path):
+              from contextlib import closing
+              require(not path.exists(), "Test database already exists")
+              with closing(sqlite.connect(path, isolation_level=None)) as db:
+                  require(db.execute("SELECT sqlite_version(), sqlite_source_id()").fetchone()
+                          == ("3.50.4", SQLITE_SOURCE), "Unexpected SQL runtime or source ID")
+                  db.execute("PRAGMA foreign_keys=ON")
+                  require(db.execute("PRAGMA foreign_keys").fetchone() == (1,), "Foreign keys disabled")
+                  db.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
+                  db.execute("CREATE TABLE child(pid INTEGER REFERENCES parent(id))")
+                  db.execute("BEGIN")
+                  db.execute("INSERT INTO parent VALUES (?, ?)", (1, "kept"))
+                  db.execute("INSERT INTO child VALUES (1)")
+                  db.execute("COMMIT")
+                  db.execute("BEGIN")
+                  db.execute("INSERT INTO parent VALUES (2, 'rolled back')")
+                  require(db.in_transaction and db.execute("SELECT count(*) FROM parent").fetchone() == (2,),
+                          "Rollback fixture missing")
+                  db.execute("ROLLBACK")
+                  try:
+                      db.execute("INSERT INTO child VALUES (99)")
+                  except sqlite.IntegrityError as exc:
+                      require(exc.sqlite_errorcode == sqlite.SQLITE_CONSTRAINT_FOREIGNKEY, "Unexpected constraint")
+                  else:
+                      raise RuntimeError("Invalid foreign key accepted")
+              with closing(sqlite.connect(path)) as db:
+                  require(db.execute("SELECT id,value FROM parent").fetchall() == [(1,"kept")], "Persistence/rollback")
+                  require(db.execute("SELECT pid FROM child").fetchall() == [(1,)], "Invalid child persisted")
+                  require(not db.execute("PRAGMA foreign_key_check").fetchall(), "Foreign key violation on reopen")
+                  require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "Database integrity failure")
+              evidence("database", persisted=True, rollback=True, foreign_keys=True, integrity_check="ok")
+
+
+          def main():
+              root = Path(sys.argv[1]).resolve(strict=True)
+              require(sys.implementation.name == "cpython" and tuple(sys.version_info) == (3,13,17,"final",0)
+                      and sys.platform == "win32" and struct.calcsize("P") == 8, "Unexpected CPython runtime")
+              require(sys.flags.isolated and sys.flags.no_site and Path(sys.executable).resolve() == root / "python.exe",
+                      "Unexpected interpreter or isolation mode")
+              require(all(Path(p).is_absolute() and Path(p).resolve().is_relative_to(root) for p in sys.path),
+                      "Import search path outside embedded distribution")
+              for name in ("python.exe", "python313.dll", "_sqlite3.pyd", "sqlite3.dll"):
+                  check_authenticode(root / name, PSF_LEAF if name in ("_sqlite3.pyd", "sqlite3.dll") else None)
+              import sqlite3
+              import _sqlite3
+              require(Path(_sqlite3.__file__).resolve(strict=True) == root / "_sqlite3.pyd", "Unexpected extension path")
+              require(Path(sqlite3.__file__).is_relative_to(root / "python313.zip"), "Unexpected sqlite3 wrapper")
+              require(sqlite3.sqlite_version == "3.50.4", "Unexpected SQLite library version")
+              evidence("runtime", python=sys.version.split()[0], bits=64, sqlite=sqlite3.sqlite_version,
+                       wrapper=sqlite3.__file__, extension=_sqlite3.__file__, source_id=SQLITE_SOURCE)
+              verify_runtime(root, ("python.exe","python313.dll","_sqlite3.pyd","sqlite3.dll"))
+              exercise(sqlite3, root.parent / "qualification.sqlite")
+
+
+          if __name__ == "__main__":
+              main()
+          '@
+            [IO.File]::WriteAllText($probe, $source, [Text.UTF8Encoding]::new($false))
+            $env:Path = "$runtime;$env:SystemRoot\System32"
+            & (Join-Path $runtime 'python.exe') -I -B -S $probe $runtime
+            if ($LASTEXITCODE -ne 0) { throw "Runtime qualification exited $LASTEXITCODE (see gate details above)" }
+            'All runtime, Authenticode, API and database gates passed.' >> $env:GITHUB_STEP_SUMMARY
+          } finally { Set-Location -LiteralPath $previous.Path }
+
+      - name: Remove the run-owned directory and verify its absence
+        id: cleanup
+        if: always() && steps.plan.outcome == 'success'
+        env:
+          RUN_NONCE: ${{ steps.plan.outputs.id }}
+          OWNED: ${{ steps.measure.outputs.owned }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUN_NONCE -cnotmatch '^[0-9a-f]{32}$') { throw 'Invalid cleanup nonce' }
+          $parent = Get-Item -LiteralPath $env:RUNNER_TEMP -ErrorAction Stop
+          $run = [IO.Path]::GetFullPath((Join-Path $parent.FullName "sqlite-proof-$env:RUN_NONCE"))
+          if ($parent.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -or
+              [IO.Path]::GetDirectoryName($run) -ne $parent.FullName.TrimEnd('\')) { throw 'Unsafe cleanup parent' }
+          if (Test-Path -LiteralPath $run) {
+            if ($env:OWNED -cne $env:RUN_NONCE) { throw 'Existing directory without creation receipt; cleanup blocked' }
+            $queue = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+            $queue.Push([IO.DirectoryInfo]::new($run))
+            while ($queue.Count) {
+              $dir = $queue.Pop()
+              if ($dir.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw 'Reparse directory in cleanup scope' }
+              foreach ($item in $dir.GetFileSystemInfos()) {
+                if ($item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw 'Reparse entry in cleanup scope' }
+                if ($item -is [IO.DirectoryInfo]) { $queue.Push($item) }
+              }
+            }
+            Remove-Item -LiteralPath $run -Recurse -Force -ErrorAction Stop
+          }
+          if (Test-Path -LiteralPath $run -ErrorAction Stop) { throw 'Run directory survived cleanup' }
+          "Cleanup verified absent: sqlite-proof-$env:RUN_NONCE" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Record the cloud measurement
+        id: receipt
+        if: always()
+        env:
+          HOST_STATE: ${{ steps.plan.outcome }}
+          RUNTIME_STATE: ${{ steps.measure.outcome }}
+          CLEANUP_STATE: ${{ steps.cleanup.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $states = "host=$env:HOST_STATE runtime=$env:RUNTIME_STATE cleanup=$env:CLEANUP_STATE"
+          if ($env:HOST_STATE -ne 'success' -or $env:RUNTIME_STATE -ne 'success' -or $env:CLEANUP_STATE -ne 'success') {
+            "Windows Server 2025 embedded SQLite qualification incomplete or failed. $states" >> $env:GITHUB_STEP_SUMMARY
+            throw "Qualification did not pass. $states"
+          }
+          "Windows Server 2025 embedded SQLite qualification — PASS. $states" >> $env:GITHUB_STEP_SUMMARY
+          'Scope: disposable cloud VM. Windows 11 host compatibility and protected deployment remain separate.' >> $env:GITHUB_STEP_SUMMARY
